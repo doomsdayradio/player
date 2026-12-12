@@ -4,6 +4,7 @@
 )]
 
 mod audio;
+mod mpris;
 mod now_playing;
 mod spectrum;
 mod updates;
@@ -11,6 +12,7 @@ mod updates;
 use audio::{Player, Status};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular;
+use mpris::{Command, Mpris};
 use now_playing::NowPlaying;
 use spectrum::{Spectrum, BANDS};
 use std::sync::{
@@ -48,6 +50,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Doomsday Radio")
+            .with_app_id("doomsday-radio")
             .with_inner_size([440.0, 400.0])
             .with_resizable(false)
             .with_maximize_button(false)
@@ -79,10 +82,12 @@ struct RadioApp {
     player: Player,
     now_playing: NowPlaying,
     updater: Updater,
+    mpris: Mpris,
     spectrum: Spectrum,
     logo: egui::TextureHandle,
     volume: f32,
     muted: bool,
+    want_play: bool,
     last_frame: Instant,
     started: Option<Instant>,
 }
@@ -137,24 +142,33 @@ impl RadioApp {
             player: Player::default(),
             now_playing: NowPlaying::new(context.egui_ctx.clone()),
             updater: Updater::new(context.egui_ctx.clone(), restart),
+            mpris: Mpris::spawn(context.egui_ctx.clone()),
             spectrum: Spectrum::new(),
             logo,
             volume: 0.65,
             muted: false,
+            want_play: false,
             last_frame: Instant::now(),
             started: None,
         }
     }
 
-    fn toggle(&mut self) {
-        if self.player.session.is_some() {
-            self.player.stop();
-            self.started = None;
-        } else {
+    fn set_playing(&mut self, play: bool) {
+        if play && self.player.session.is_none() {
             self.player
                 .start(if self.muted { 0.0 } else { self.volume });
             self.started = Some(Instant::now());
+            self.want_play = true;
+        } else if !play && self.player.session.is_some() {
+            self.player.stop();
+            self.started = None;
+            self.want_play = false;
         }
+    }
+
+    fn toggle(&mut self) {
+        let play = self.player.session.is_none();
+        self.set_playing(play);
     }
 
     fn visible_title(snapshot: &now_playing::Snapshot) -> Option<&str> {
@@ -361,6 +375,27 @@ impl eframe::App for RadioApp {
         {
             self.toggle();
         }
+        for command in self.mpris.drain() {
+            match command {
+                Command::Play => self.set_playing(true),
+                Command::Pause => {
+                    if self.player.session.is_some() {
+                        self.player.stop();
+                        self.started = None;
+                    }
+                    // want_play bleibt true => MPRIS meldet "Paused", Play startet neu.
+                }
+                Command::Stop => self.set_playing(false),
+                Command::PlayPause => {
+                    let play = self.player.session.is_none();
+                    self.set_playing(play);
+                }
+                Command::SetVolume(value) => {
+                    self.volume = (value as f32).clamp(0.0, 1.0);
+                    self.muted = self.volume == 0.0;
+                }
+            }
+        }
         let status = self
             .player
             .session
@@ -387,6 +422,7 @@ impl eframe::App for RadioApp {
             Some(Status::Buffering) => ("SIGNAL PUFFERT", AMBER),
             Some(Status::Retry(_)) => ("NEUER VERSUCH", Color32::from_rgb(255, 90, 61)),
         };
+        let title = self.now_playing.snapshot();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(18.0))
             .show(context, |ui| {
@@ -425,7 +461,6 @@ impl eframe::App for RadioApp {
                         }
                     });
                 });
-                let title = self.now_playing.snapshot();
                 if let Some(text) = Self::visible_title(&title) {
                     ui.add(
                         egui::Label::new(RichText::new(text).monospace().size(13.0).color(TEXT))
@@ -526,6 +561,12 @@ impl eframe::App for RadioApp {
         if let Some(session) = &self.player.session {
             session.set_volume(if self.muted { 0.0 } else { self.volume });
         }
+        self.mpris.sync(
+            self.player.session.is_some(),
+            self.want_play,
+            f64::from(if self.muted { 0.0 } else { self.volume }),
+            Self::visible_title(&title).map(str::to_owned),
+        );
         let active = self.player.session.is_some()
             || self.spectrum.levels.iter().any(|level| *level > 0.001);
         if active {

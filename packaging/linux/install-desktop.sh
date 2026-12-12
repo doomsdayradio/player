@@ -19,7 +19,9 @@ printf '%s\n' \
   "Exec=\"$exec_path\"" \
   "Icon=$icon_path" \
   'Terminal=false' \
-  'Categories=AudioVideo;Audio;' \
+  'Categories=AudioVideo;Audio;Network;' \
+  'Keywords=radio;stream;doomsday;' \
+  'StartupWMClass=doomsday-radio' \
   > "$applications_dir/doomsday-radio.desktop"
 
 if command -v update-desktop-database > /dev/null 2>&1; then
