@@ -40,6 +40,7 @@ pub struct Session {
     pub cancelled: AtomicBool,
     pub status: Mutex<Status>,
     pub snapshot: Mutex<Snapshot>,
+    title: Mutex<Option<String>>,
     volume: AtomicU32,
 }
 
@@ -53,8 +54,13 @@ impl Session {
                 sample_rate: 44_100,
                 updated: Instant::now(),
             }),
+            title: Mutex::new(None),
             volume: AtomicU32::new(volume.to_bits()),
         }
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().unwrap().clone()
     }
 
     fn set_status(&self, status: Status) {
@@ -115,6 +121,23 @@ struct HttpSource {
     chunk: Vec<u8>,
     position: usize,
     session: Arc<Session>,
+    metaint: u64,
+    audio_left: u64,
+    meta: MetaStage,
+}
+
+enum MetaStage {
+    Audio,
+    Length,
+    Body { buf: Vec<u8> },
+}
+
+fn parse_stream_title(block: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(block);
+    let start = text.find("StreamTitle='")? + "StreamTitle='".len();
+    let end = text[start..].find('\'')? + start;
+    let title = text[start..end].trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 async fn cancelled(session: &Session) {
@@ -139,19 +162,67 @@ impl HttpSource {
             tokio::select! {
                 _ = cancelled(&session) => Err("Gestoppt".into()),
                 result = tokio::time::timeout(Duration::from_secs(10), client.get(STREAM_URL)
-                    .header("Accept-Encoding", "identity").header("Icy-MetaData", "0").send()) => {
+                    .header("Accept-Encoding", "identity").header("Icy-MetaData", "1").send()) => {
                     result.map_err(|_| "Verbindung dauert zu lange".to_string())?
                         .and_then(reqwest::Response::error_for_status).map_err(|error| error.to_string())
                 }
             }
         })?;
+        let metaint = response
+            .headers()
+            .get("icy-metaint")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(0);
         Ok(Self {
             runtime,
             response: Mutex::new(response),
             chunk: Vec::new(),
             position: 0,
             session,
+            metaint,
+            audio_left: metaint,
+            meta: MetaStage::Audio,
         })
+    }
+
+    fn next_chunk(&mut self) -> io::Result<bool> {
+        let response = self.response.get_mut().unwrap();
+        let next = self.runtime.block_on(async {
+            tokio::select! {
+                _ = cancelled(&self.session) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Gestoppt")),
+                result = tokio::time::timeout(Duration::from_secs(8), response.chunk()) => {
+                    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Keine Streamdaten"))?
+                        .map_err(io::Error::other)
+                }
+            }
+        })?;
+        match next {
+            Some(chunk) => {
+                self.chunk = chunk.to_vec();
+                self.position = 0;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn read_exact_stream(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.position == self.chunk.len() && !self.next_chunk()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Stream endete in Metadaten",
+                ));
+            }
+            let count = (out.len() - done).min(self.chunk.len() - self.position);
+            out[done..done + count].copy_from_slice(&self.chunk[self.position..self.position + count]);
+            self.position += count;
+            done += count;
+        }
+        Ok(())
     }
 }
 
@@ -163,29 +234,66 @@ impl Read for HttpSource {
         if self.session.cancelled.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Gestoppt"));
         }
-        while self.position == self.chunk.len() {
-            let response = self.response.get_mut().unwrap();
-            let next = self.runtime.block_on(async {
-                tokio::select! {
-                    _ = cancelled(&self.session) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Gestoppt")),
-                    result = tokio::time::timeout(Duration::from_secs(8), response.chunk()) => {
-                        result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Keine Streamdaten"))?
-                            .map_err(io::Error::other)
-                    }
+        loop {
+            if matches!(self.meta, MetaStage::Length) {
+                let mut length = [0u8; 1];
+                self.read_exact_stream(&mut length)?;
+                if length[0] == 0 {
+                    self.audio_left = self.metaint;
+                    self.meta = MetaStage::Audio;
+                } else {
+                    self.meta = MetaStage::Body {
+                        buf: vec![0u8; length[0] as usize * 16],
+                    };
                 }
-            })?;
-            match next {
-                Some(chunk) => {
-                    self.chunk = chunk.to_vec();
-                    self.position = 0;
-                }
-                None => return Ok(0),
+                continue;
             }
+            if matches!(self.meta, MetaStage::Body { .. }) {
+                let stage = std::mem::replace(&mut self.meta, MetaStage::Audio);
+                let MetaStage::Body { mut buf } = stage else {
+                    unreachable!()
+                };
+                self.read_exact_stream(&mut buf)?;
+                if let Some(title) = parse_stream_title(&buf) {
+                    *self.session.title.lock().unwrap() = Some(title);
+                }
+                self.audio_left = self.metaint;
+                continue;
+            }
+            let limit = if self.metaint > 0 {
+                self.audio_left as usize
+            } else {
+                usize::MAX
+            };
+            if limit == 0 {
+                self.meta = MetaStage::Length;
+                continue;
+            }
+            let want = buffer.len().min(limit);
+            if self.position == self.chunk.len() {
+                let next = self.runtime.block_on(async {
+                    tokio::select! {
+                        _ = cancelled(&self.session) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Gestoppt")),
+                        result = tokio::time::timeout(Duration::from_secs(8), self.response.get_mut().unwrap().chunk()) => {
+                            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Keine Streamdaten"))?
+                                .map_err(io::Error::other)
+                        }
+                    }
+                })?;
+                let Some(chunk) = next else {
+                    return Ok(0);
+                };
+                self.chunk = chunk.to_vec();
+                self.position = 0;
+            }
+            let count = want.min(self.chunk.len() - self.position);
+            buffer[..count].copy_from_slice(&self.chunk[self.position..self.position + count]);
+            self.position += count;
+            if self.metaint > 0 {
+                self.audio_left -= count as u64;
+            }
+            return Ok(count);
         }
-        let count = buffer.len().min(self.chunk.len() - self.position);
-        buffer[..count].copy_from_slice(&self.chunk[self.position..self.position + count]);
-        self.position += count;
-        Ok(count)
     }
 }
 
@@ -407,6 +515,17 @@ impl Source for LiveSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icy_stream_title_is_parsed_from_metadata_block() {
+        assert_eq!(
+            parse_stream_title(b"StreamTitle='Manuboi - Rust Tongues';\0\0")
+                .as_deref(),
+            Some("Manuboi - Rust Tongues")
+        );
+        assert_eq!(parse_stream_title(b"StreamTitle='';").as_deref(), None);
+        assert_eq!(parse_stream_title(b"StreamUrl='x';").as_deref(), None);
+    }
 
     #[test]
     fn source_underflow_does_not_block_and_stop_is_immediate() {

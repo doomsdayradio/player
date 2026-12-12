@@ -21,8 +21,10 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io = "2"
 flate2 = "1"
 tar = "0.4"
+zbus = "4"
 
 [target.'cfg(windows)'.build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
