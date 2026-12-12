@@ -36,6 +36,13 @@ const LOGO: &[u8] = include_bytes!("../assets/doomsday-radio.png");
 const RADIO_FONT: &[u8] = include_bytes!("../assets/ShareTechMono-Regular.ttf");
 
 fn main() -> eframe::Result {
+    // Damit der ALSA-Stream bei PipeWire/KDE nicht als "PipeWire" auftaucht.
+    if std::env::var_os("PIPEWIRE_ALSA").is_none() {
+        std::env::set_var(
+            "PIPEWIRE_ALSA",
+            r#"{ application.name = "Doomsday Radio" media.name = "Doomsday Radio" node.name = doomsday-radio.media media.role = music }"#,
+        );
+    }
     let restart = Arc::new(AtomicBool::new(false));
     let restart_path = std::env::current_exe().ok();
     let app_restart = restart.clone();
@@ -423,6 +430,12 @@ impl eframe::App for RadioApp {
             Some(Status::Retry(_)) => ("NEUER VERSUCH", Color32::from_rgb(255, 90, 61)),
         };
         let title = self.now_playing.snapshot();
+        let icy_title = self
+            .player
+            .session
+            .as_ref()
+            .and_then(|session| session.title());
+        let display_title = icy_title.as_deref().or_else(|| Self::visible_title(&title));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(18.0))
             .show(context, |ui| {
@@ -461,7 +474,7 @@ impl eframe::App for RadioApp {
                         }
                     });
                 });
-                if let Some(text) = Self::visible_title(&title) {
+                if let Some(text) = display_title {
                     ui.add(
                         egui::Label::new(RichText::new(text).monospace().size(13.0).color(TEXT))
                             .truncate(),
@@ -565,7 +578,7 @@ impl eframe::App for RadioApp {
             self.player.session.is_some(),
             self.want_play,
             f64::from(if self.muted { 0.0 } else { self.volume }),
-            Self::visible_title(&title).map(str::to_owned),
+            display_title.map(str::to_owned),
         );
         let active = self.player.session.is_some()
             || self.spectrum.levels.iter().any(|level| *level > 0.001);
