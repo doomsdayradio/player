@@ -13,6 +13,8 @@
 .env.*
 !.env.example
 
+.vscode/
+
 .DS_Store
 Thumbs.db
 Desktop.ini

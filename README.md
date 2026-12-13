@@ -27,8 +27,30 @@ Ein kleiner Player für [Doomsday Radio](https://doomsday.radio).
 - **macOS:** Das Archiv entpacken und `Doomsday Radio.app` öffnen (Intel und Apple Silicon).
 - **Linux:** Das Archiv entpacken und `doomsday-radio-linux-x64` starten.
 
-Unter Windows und Linux lassen sich Updates über das Update-Symbol im Player installieren.
+Unter Windows und Linux lassen sich Updates über **UPDATES** im Player installieren.
 Auf macOS die neue Version herunterladen und die bisherige App ersetzen.
+
+## Bedienung und Portabilität
+
+- **Leertaste:** Wiedergabe starten oder stoppen. **M:** stummschalten.
+  Bei Lautstärke 0 stellt **M** oder das Lautsprechersymbol den letzten
+  hörbaren Pegel wieder her. Mit Tab lassen sich die Bedienelemente per
+  Tastatur erreichen.
+- Lange Titel werden gekürzt; der vollständige Text erscheint beim Darüberfahren.
+- **UPDATES** zeigt verfügbare Versionen, Downloadfortschritt und Fehler an.
+  Nach einem Fehler lässt sich die Prüfung dort erneut starten.
+- Die Windows-EXE und das Linux-Programm bleiben einzelne portable Dateien:
+  Logo, Schrift und Symbole sind eingebettet. Es gibt keine zusätzlichen
+  UI-Dateien, keinen Browser und keine Asset-Downloads beim Start.
+  Die Linux-Desktopintegration und das macOS-App-Bundle bleiben optional bzw.
+  plattformspezifisch wie bisher.
+- Die Spektrumanalyse verarbeitet nur neue Audioblöcke; zwischen ihnen laufen
+  die Pegel weich weiter. Ohne Wiedergabe gibt es keine dauerhafte Animation.
+  Bei stummem Ton oder Verbindungsversuchen wird seltener neu gezeichnet.
+
+Updates werden vor dem Ersetzen der Programmdatei auf Größe und SHA-256-Prüfsumme
+geprüft; anschließend startet der Player neu. Die Installation muss wie bisher
+im Player ausgelöst werden.
 
 ## Selbst kompilieren
 
@@ -43,3 +65,10 @@ cargo build --locked --release
 ```
 
 Die fertige Programmdatei liegt unter `target/release`.
+Release-Builds priorisieren eine kleine Datei (`opt-level = "z"`, Fat LTO),
+ohne die Schrift-Fallbacks für internationale Titel zu entfernen.
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```

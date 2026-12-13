@@ -10,7 +10,6 @@ mod updates;
 
 use audio::{Player, Status};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use egui_phosphor::regular;
 use now_playing::NowPlaying;
 use spectrum::{Spectrum, BANDS};
 use std::sync::{
@@ -28,10 +27,137 @@ const AMBER: Color32 = Color32::from_rgb(255, 157, 47);
 const GLOW: Color32 = Color32::from_rgb(255, 209, 102);
 const RUST: Color32 = Color32::from_rgb(180, 75, 47);
 const SIGNAL: Color32 = Color32::from_rgb(131, 255, 171);
-const PHOSPHOR: Color32 = Color32::from_rgb(209, 255, 69);
 const LINE: Color32 = Color32::from_rgb(83, 54, 38);
 const LOGO: &[u8] = include_bytes!("../assets/doomsday-radio.png");
 const RADIO_FONT: &[u8] = include_bytes!("../assets/ShareTechMono-Regular.ttf");
+
+fn toggle_mute(muted: &mut bool, volume: &mut f32, last_nonzero_volume: f32) {
+    if *muted {
+        *muted = false;
+    } else if *volume == 0.0 {
+        *volume = last_nonzero_volume;
+    } else {
+        *muted = true;
+    }
+}
+
+fn remember_nonzero_volume(last_volume: &mut f32, volume: f32, dragging: bool) {
+    if volume > 0.0 && !dragging {
+        *last_volume = volume;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Stop,
+    Volume,
+    Muted,
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, primary: bool) -> egui::Response {
+    let size = if primary { 52.0 } else { 32.0 };
+    let response = ui.add(
+        egui::Button::new("")
+            .min_size(Vec2::splat(size))
+            .fill(if primary { AMBER } else { SURFACE })
+            .stroke(Stroke::new(1.0_f32, if primary { GLOW } else { LINE }))
+            .corner_radius(6),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let color = if primary {
+        SURFACE
+    } else if response.hovered() || response.has_focus() {
+        GLOW
+    } else {
+        TEXT
+    };
+    let center = response.rect.center();
+    let point = |x, y| center + Vec2::new(x, y);
+    let painter = ui.painter();
+    if primary && response.hovered() {
+        painter.rect_filled(response.rect.shrink(1.0), 5, GLOW);
+    }
+    match icon {
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![point(-6.0, -10.0), point(10.0, 0.0), point(-6.0, 10.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Stop => {
+            painter.rect_filled(Rect::from_center_size(center, Vec2::splat(17.0)), 2, color);
+        }
+        Icon::Volume | Icon::Muted => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    point(-9.0, -3.0),
+                    point(-5.0, -3.0),
+                    point(0.0, -7.0),
+                    point(0.0, 7.0),
+                    point(-5.0, 3.0),
+                    point(-9.0, 3.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            let stroke = Stroke::new(1.5_f32, color);
+            if matches!(icon, Icon::Muted) {
+                painter.line_segment([point(4.0, -3.0), point(10.0, 3.0)], stroke);
+                painter.line_segment([point(4.0, 3.0), point(10.0, -3.0)], stroke);
+            } else {
+                for (x, height) in [(4.0, 3.0), (8.0, 6.0)] {
+                    painter.add(egui::Shape::line(
+                        vec![point(x, -height), point(x + 2.0, 0.0), point(x, height)],
+                        stroke,
+                    ));
+                }
+            }
+        }
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            response.rect.expand(3.0),
+            8,
+            Stroke::new(2.0_f32, GLOW),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response.on_hover_text(label)
+}
+
+fn spectrum_mesh(rect: Rect, levels: &[f32; BANDS]) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(BANDS * 8);
+    mesh.reserve_triangles(BANDS * 4);
+    let step = rect.width() / BANDS as f32;
+    for (index, level) in levels.iter().enumerate() {
+        let left = rect.left() + index as f32 * step;
+        let right = left + (step - 3.0).max(1.0);
+        let top = rect.bottom() - (level * rect.height()).max(2.0);
+        let top_color = if *level < 0.01 { LINE } else { AMBER };
+        let bottom_color = if *level < 0.01 { LINE } else { RUST };
+        let start = mesh.vertices.len() as u32;
+        for (position, color) in [
+            (Pos2::new(left, top), top_color),
+            (Pos2::new(right, top), top_color),
+            (Pos2::new(right, rect.bottom()), bottom_color),
+            (Pos2::new(left, rect.bottom()), bottom_color),
+        ] {
+            mesh.colored_vertex(position, color);
+        }
+        mesh.add_triangle(start, start + 1, start + 2);
+        mesh.add_triangle(start, start + 2, start + 3);
+        if *level >= 0.01 {
+            mesh.add_colored_rect(
+                Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + 1.5)),
+                GLOW,
+            );
+        }
+    }
+    mesh
+}
 
 fn main() -> eframe::Result {
     let restart = Arc::new(AtomicBool::new(false));
@@ -48,7 +174,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Doomsday Radio")
-            .with_inner_size([440.0, 400.0])
+            .with_inner_size([440.0, 470.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(egui::IconData {
@@ -82,9 +208,11 @@ struct RadioApp {
     spectrum: Spectrum,
     logo: egui::TextureHandle,
     volume: f32,
+    last_nonzero_volume: f32,
     muted: bool,
     last_frame: Instant,
     started: Option<Instant>,
+    last_spectrum_updated: Option<Instant>,
 }
 
 impl RadioApp {
@@ -98,14 +226,11 @@ impl RadioApp {
             "radio-mono".into(),
             egui::FontData::from_static(RADIO_FONT).into(),
         );
-        for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
-            fonts
-                .families
-                .get_mut(&family)
-                .unwrap()
-                .insert(0, "radio-mono".into());
-        }
-        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Monospace)
+            .unwrap()
+            .insert(0, "radio-mono".into());
         context.egui_ctx.set_fonts(fonts);
         let logo =
             context
@@ -140,13 +265,16 @@ impl RadioApp {
             spectrum: Spectrum::new(),
             logo,
             volume: 0.65,
+            last_nonzero_volume: 0.65,
             muted: false,
             last_frame: Instant::now(),
             started: None,
+            last_spectrum_updated: None,
         }
     }
 
     fn toggle(&mut self) {
+        self.last_spectrum_updated = None;
         if self.player.session.is_some() {
             self.player.stop();
             self.started = None;
@@ -168,15 +296,8 @@ impl RadioApp {
         }
     }
 
-    fn update_menu_visible(state: &UpdateState) -> bool {
-        !matches!(state, UpdateState::Checking | UpdateState::Error(_))
-    }
-
     fn update_menu(&self, ui: &mut egui::Ui) {
         let state = self.updater.state();
-        if !Self::update_menu_visible(&state) {
-            return;
-        }
         let color = match &state {
             UpdateState::Available(_) => SIGNAL,
             UpdateState::Error(_) => AMBER,
@@ -184,12 +305,18 @@ impl RadioApp {
         };
         let tooltip = match &state {
             UpdateState::Available(release) => format!("Update verfügbar: {}", release.tag),
+            UpdateState::Error(error) => error.clone(),
             _ => "Updates".to_owned(),
         };
         ui.menu_button(
-            RichText::new(regular::ARROWS_CLOCKWISE)
-                .size(16.0)
-                .color(color),
+            RichText::new(if matches!(state, UpdateState::Available(_)) {
+                "UPDATE"
+            } else {
+                "UPDATES"
+            })
+            .monospace()
+            .size(10.0)
+            .color(color),
             |ui| {
                 ui.set_max_width(280.0);
                 ui.label(format!(
@@ -208,23 +335,11 @@ impl RadioApp {
                     UpdateState::Available(release) => {
                         ui.label(RichText::new(&release.tag).color(SIGNAL));
                         if updates::CAN_INSTALL {
-                            if ui
-                                .button(format!(
-                                    "{} Herunterladen & neu starten",
-                                    regular::DOWNLOAD_SIMPLE
-                                ))
-                                .clicked()
-                            {
+                            if ui.button("Herunterladen & neu starten").clicked() {
                                 self.updater.install(release.clone());
                                 ui.close_menu();
                             }
-                        } else if ui
-                            .button(format!(
-                                "{} Release herunterladen",
-                                regular::DOWNLOAD_SIMPLE
-                            ))
-                            .clicked()
-                        {
+                        } else if ui.button("Release herunterladen").clicked() {
                             ui.ctx()
                                 .open_url(egui::OpenUrl::new_tab(release.url(&release.asset)));
                         }
@@ -247,13 +362,7 @@ impl RadioApp {
                     }
                 }
                 if ui
-                    .add_enabled(
-                        !state.busy(),
-                        egui::Button::new(format!(
-                            "{} Auf Updates prüfen",
-                            regular::ARROWS_CLOCKWISE
-                        )),
-                    )
+                    .add_enabled(!state.busy(), egui::Button::new("Auf Updates prüfen"))
                     .clicked()
                 {
                     self.updater.check();
@@ -279,58 +388,28 @@ impl RadioApp {
                 Stroke::new(1.0_f32, LINE.gamma_multiply(0.6)),
             );
         }
-        for column in 0..=8 {
-            let horizontal = rect.left() + rect.width() * column as f32 / 8.0;
-            painter.line_segment(
-                [
-                    Pos2::new(horizontal, rect.top()),
-                    Pos2::new(horizontal, rect.top() + 4.0),
-                ],
-                Stroke::new(1.0_f32, LINE),
-            );
-        }
-        let step = rect.width() / BANDS as f32;
-        let segments = ((height - 4.0) / 5.0).floor().max(1.0) as usize;
-        for (index, level) in self.spectrum.levels.iter().enumerate() {
-            let left = rect.left() + index as f32 * step;
-            let lit = (level * segments as f32).ceil() as usize;
-            for segment in 0..lit.max(1) {
-                let bottom = rect.bottom() - segment as f32 * 5.0;
-                let bar = Rect::from_min_max(
-                    Pos2::new(left, bottom - 3.0),
-                    Pos2::new(left + (step - 3.0).max(2.0), bottom),
-                );
-                let position = segment as f32 / segments as f32;
-                let color = if *level < 0.01 {
-                    LINE
-                } else if position < 0.32 {
-                    RUST
-                } else if position < 0.74 {
-                    PHOSPHOR
-                } else {
-                    TEXT
-                };
-                painter.rect_filled(bar, 0.0, color);
-            }
-        }
+        painter.add(spectrum_mesh(rect, &self.spectrum.levels));
     }
 
     fn station_header(&self, ui: &mut egui::Ui) {
-        let height = (ui.available_height() - 200.0).clamp(120.0, 144.0);
+        let height = 124.0;
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         let painter = ui.painter_at(rect);
         let center = rect.center();
-        for tick in 0..48 {
-            let angle = std::f32::consts::TAU * tick as f32 / 48.0;
-            let direction = Vec2::new(angle.cos(), angle.sin());
-            painter.line_segment(
-                [
-                    center + direction * (height / 2.0 - 4.0),
-                    center + direction * (height / 2.0),
-                ],
-                Stroke::new(1.0_f32, LINE),
-            );
+        for (left, right) in [
+            (rect.left(), center.x - 80.0),
+            (center.x + 80.0, rect.right()),
+        ] {
+            for offset in [-3.0, 3.0] {
+                painter.line_segment(
+                    [
+                        Pos2::new(left, center.y + offset),
+                        Pos2::new(right, center.y + offset),
+                    ],
+                    Stroke::new(1.0_f32, LINE),
+                );
+            }
         }
         let image_height = height - 4.0;
         let image_width = image_height * self.logo.size()[0] as f32 / self.logo.size()[1] as f32;
@@ -356,30 +435,37 @@ impl eframe::App for RadioApp {
     fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         let elapsed = self.last_frame.elapsed().as_secs_f32().min(0.1);
         self.last_frame = Instant::now();
-        if context.input(|input| input.key_pressed(egui::Key::Space))
-            && !context.wants_keyboard_input()
+        if !context.wants_keyboard_input()
+            && context.input(|input| input.key_pressed(egui::Key::Space))
         {
             self.toggle();
+        }
+        if context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
+            toggle_mute(&mut self.muted, &mut self.volume, self.last_nonzero_volume);
         }
         let status = self
             .player
             .session
             .as_ref()
             .map(|session| session.status.lock().unwrap().clone());
-        let mut samples = None;
-        if let Some(session) = &self.player.session {
-            if let Ok(snapshot) = session.snapshot.try_lock() {
-                if snapshot.updated.elapsed() < Duration::from_millis(250) {
-                    samples = Some((snapshot.samples, snapshot.sample_rate));
-                }
-            }
+        let samples = self.player.session.as_ref().and_then(|session| {
+            let snapshot = session.snapshot.try_lock().ok()?;
+            (!self.muted
+                && self.volume > 0.0
+                && self.last_spectrum_updated != Some(snapshot.updated)
+                && snapshot.updated.elapsed() < Duration::from_millis(250))
+            .then(|| (snapshot.samples, snapshot.sample_rate, snapshot.updated))
+        });
+        if let Some((samples, rate, updated)) = samples {
+            self.spectrum.analyze(&samples, rate);
+            self.last_spectrum_updated = Some(updated);
         }
-        if let Some((samples, rate)) = samples {
-            self.spectrum
-                .update(&samples, rate, if self.muted { 0.0 } else { 1.0 }, elapsed);
-        } else {
-            self.spectrum.update(&[], 44_100, 0.0, elapsed);
-        }
+        let audible = !self.muted
+            && self.volume > 0.0
+            && self
+                .last_spectrum_updated
+                .is_some_and(|updated| updated.elapsed() < Duration::from_millis(250));
+        self.spectrum.advance(audible, elapsed);
         let (status_text, status_color) = match &status {
             None => ("SIGNAL BEREIT", MUTED),
             Some(Status::Connecting) => ("VERBINDET", AMBER),
@@ -388,108 +474,154 @@ impl eframe::App for RadioApp {
             Some(Status::Retry(_)) => ("NEUER VERSUCH", Color32::from_rgb(255, 90, 61)),
         };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(18.0))
+            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(20.0))
             .show(context, |ui| {
-                let background = ui.max_rect();
-                let mut vertical = background.top();
-                while vertical < background.bottom() {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(background.left(), vertical),
-                            Pos2::new(background.right(), vertical),
-                        ],
-                        Stroke::new(1.0_f32, Color32::from_black_alpha(14)),
-                    );
-                    vertical += 4.0;
-                }
-                self.station_header(ui);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(if self.player.session.is_some() {
-                            "NOW PLAYING"
-                        } else {
-                            "STREAM //"
-                        })
-                        .font(FontId::monospace(11.0))
-                        .color(AMBER),
+                        RichText::new("LIVE TRANSMISSION")
+                            .monospace()
+                            .size(10.0)
+                            .color(AMBER),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let response = ui.label(
-                            RichText::new(status_text)
+                        ui.label(
+                            RichText::new("EST. 2222")
                                 .monospace()
-                                .size(11.0)
-                                .color(status_color),
+                                .size(10.0)
+                                .color(MUTED),
                         );
-                        if let Some(Status::Retry(message)) = &status {
-                            response.on_hover_text(message);
-                        }
                     });
                 });
-                let title = self.now_playing.snapshot();
-                if let Some(text) = Self::visible_title(&title) {
-                    ui.add(
-                        egui::Label::new(RichText::new(text).monospace().size(13.0).color(TEXT))
+                self.station_header(ui);
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(6)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if self.player.session.is_some() {
+                                    "NOW PLAYING"
+                                } else {
+                                    "LIVE STREAM"
+                                })
+                                .monospace()
+                                .size(10.0)
+                                .color(AMBER),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (dot, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.0, status_color);
+                                    let response = ui.label(
+                                        RichText::new(status_text)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(status_color),
+                                    );
+                                    if let Some(Status::Retry(message)) = &status {
+                                        response.on_hover_text(message);
+                                    }
+                                },
+                            );
+                        });
+                        let title = self.now_playing.snapshot();
+                        let text = Self::visible_title(&title).unwrap_or("Doomsday Radio");
+                        ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .font(FontId::proportional(17.0))
+                                    .color(TEXT),
+                            )
                             .truncate(),
-                    )
-                    .on_hover_text(text);
-                }
-                ui.add_space(10.0);
-                self.visualizer(ui, (ui.available_height() - 116.0).max(28.0));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("40 Hz").monospace().size(9.0).color(MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("16 kHz").monospace().size(9.0).color(MUTED));
+                        )
+                        .on_hover_text(title.error.as_deref().unwrap_or(text));
+                        ui.add_space(4.0);
+                        self.visualizer(ui, 60.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("40 Hz").monospace().size(9.0).color(MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("16 kHz").monospace().size(9.0).color(MUTED),
+                                    );
+                                },
+                            );
+                        });
                     });
-                });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let playing = self.player.session.is_some();
-                    let icon = if playing {
-                        regular::STOP
-                    } else {
-                        regular::PLAY
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(icon).size(23.0).color(GLOW))
-                                .fill(SURFACE)
-                                .stroke(Stroke::new(1.0_f32, AMBER.gamma_multiply(0.65)))
-                                .corner_radius(22.0)
-                                .min_size(Vec2::new(44.0, 44.0)),
-                        )
-                        .on_hover_text(if playing { "Stoppen" } else { "Abspielen" })
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        if playing { Icon::Stop } else { Icon::Play },
+                        if playing {
+                            "Stoppen (Leertaste)"
+                        } else {
+                            "Abspielen (Leertaste)"
+                        },
+                        true,
+                    )
+                    .clicked()
                     {
                         self.toggle();
                     }
-                    let icon = if self.muted || self.volume == 0.0 {
-                        regular::SPEAKER_SLASH
+                    ui.vertical(|ui| {
+                        ui.set_min_width(64.0);
+                        ui.label(
+                            RichText::new(if playing { "STOPPEN" } else { "ABSPIELEN" })
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new("LEERTASTE")
+                                .monospace()
+                                .size(9.0)
+                                .color(MUTED),
+                        );
+                    });
+                    let sound_silent = self.muted || self.volume == 0.0;
+                    let icon = if sound_silent {
+                        Icon::Muted
                     } else {
-                        regular::SPEAKER_HIGH
+                        Icon::Volume
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(icon).size(21.0))
-                                .frame(false)
-                                .min_size(Vec2::new(28.0, 36.0)),
-                        )
-                        .on_hover_text(if self.muted {
-                            "Ton einschalten"
+                    if icon_button(
+                        ui,
+                        icon,
+                        if sound_silent {
+                            "Ton einschalten (M)"
                         } else {
-                            "Stummschalten"
-                        })
-                        .clicked()
+                            "Stummschalten (M)"
+                        },
+                        false,
+                    )
+                    .clicked()
                     {
-                        self.muted = !self.muted;
+                        toggle_mute(&mut self.muted, &mut self.volume, self.last_nonzero_volume);
                     }
-                    let slider_width = (ui.available_width() - 47.0).max(80.0);
+                    let slider_width = (ui.available_width() - 47.0).max(60.0);
                     ui.spacing_mut().slider_width = slider_width;
-                    let changed = ui
+                    let volume_response = ui
                         .add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
-                        .on_hover_text("Lautstärke")
-                        .changed();
-                    if changed {
+                        .on_hover_text("Lautstärke");
+                    if volume_response.changed() {
+                        remember_nonzero_volume(
+                            &mut self.last_nonzero_volume,
+                            self.volume,
+                            volume_response.dragged(),
+                        );
                         self.muted = false;
+                    }
+                    if volume_response.drag_stopped() {
+                        remember_nonzero_volume(&mut self.last_nonzero_volume, self.volume, false);
                     }
                     ui.label(
                         RichText::new(format!("{:02}%", (self.volume * 100.0).round() as u32))
@@ -499,12 +631,14 @@ impl eframe::App for RadioApp {
                     );
                 });
                 ui.add_space(8.0);
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(
+                    ui.hyperlink_to(
                         RichText::new("DOOMSDAY.RADIO")
                             .monospace()
                             .size(10.0)
                             .color(MUTED),
+                        "https://doomsday.radio",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let seconds = self.started.map_or(0, |start| start.elapsed().as_secs());
@@ -526,10 +660,10 @@ impl eframe::App for RadioApp {
         if let Some(session) = &self.player.session {
             session.set_volume(if self.muted { 0.0 } else { self.volume });
         }
-        let active = self.player.session.is_some()
-            || self.spectrum.levels.iter().any(|level| *level > 0.001);
-        if active {
+        if audible || self.spectrum.levels.iter().any(|level| *level > 0.001) {
             context.request_repaint_after(Duration::from_millis(33));
+        } else if self.player.session.is_some() {
+            context.request_repaint_after(Duration::from_millis(250));
         }
     }
 }
@@ -537,6 +671,34 @@ impl eframe::App for RadioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mute_restores_the_last_nonzero_volume() {
+        let mut muted = false;
+        let mut volume = 0.0;
+        toggle_mute(&mut muted, &mut volume, 0.65);
+        assert_eq!(volume, 0.65);
+        assert!(!muted);
+
+        toggle_mute(&mut muted, &mut volume, 0.65);
+        assert!(muted);
+        assert_eq!(volume, 0.65);
+        toggle_mute(&mut muted, &mut volume, 0.65);
+        assert!(!muted);
+    }
+
+    #[test]
+    fn dragging_volume_to_zero_preserves_the_previous_level() {
+        let mut last_volume = 0.65;
+        remember_nonzero_volume(&mut last_volume, 0.05, true);
+        remember_nonzero_volume(&mut last_volume, 0.0, true);
+        assert_eq!(last_volume, 0.65);
+
+        remember_nonzero_volume(&mut last_volume, 0.35, false);
+        assert_eq!(last_volume, 0.35);
+        remember_nonzero_volume(&mut last_volume, 0.0, false);
+        assert_eq!(last_volume, 0.35);
+    }
 
     #[test]
     fn unavailable_titles_are_hidden_even_with_a_cached_message() {
@@ -553,26 +715,13 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_update_checks_hide_the_menu() {
-        assert!(!RadioApp::update_menu_visible(&UpdateState::Checking));
-        assert!(!RadioApp::update_menu_visible(&UpdateState::Error(
-            "Offline".into()
-        )));
-        for state in [
-            UpdateState::Current,
-            UpdateState::Available(updates::Release {
-                tag: "build-10-1".into(),
-                asset: "doomsday-radio-windows-x64.exe".into(),
-                size: 100,
-            }),
-            UpdateState::Downloading {
-                received: 0,
-                total: 100,
-            },
-            UpdateState::Installing,
-            UpdateState::Restarting,
-        ] {
-            assert!(RadioApp::update_menu_visible(&state));
+    fn spectrum_geometry_stays_bounded_at_full_volume() {
+        let rect = Rect::from_min_size(Pos2::new(20.0, 40.0), Vec2::new(376.0, 60.0));
+        for level in [0.0, 0.001, 0.5, 1.0] {
+            let mesh = spectrum_mesh(rect, &[level; BANDS]);
+            assert!(mesh.is_valid());
+            assert!(mesh.vertices.len() <= 384);
+            assert!(mesh.vertices.iter().all(|vertex| rect.contains(vertex.pos)));
         }
     }
 

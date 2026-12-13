@@ -7,7 +7,6 @@ description = "A tiny native player exclusively for Doomsday Radio"
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui-phosphor = { version = "0.9", default-features = false, features = ["regular"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rodio = { version = "0.20.1", default-features = false }
@@ -29,8 +28,8 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 winresource = "0.1"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"

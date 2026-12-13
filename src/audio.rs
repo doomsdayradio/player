@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{AudioBufferRef, SampleBuffer},
     codecs::DecoderOptions,
     errors::Error as DecodeError,
     formats::{FormatOptions, FormatReader},
@@ -176,7 +176,8 @@ impl Read for HttpSource {
             })?;
             match next {
                 Some(chunk) => {
-                    self.chunk = chunk.to_vec();
+                    self.chunk.clear();
+                    self.chunk.extend_from_slice(&chunk);
                     self.position = 0;
                 }
                 None => return Ok(0),
@@ -250,14 +251,30 @@ fn send_pcm(sender: &SyncSender<Vec<f32>>, mut samples: Vec<f32>, session: &Sess
     }
 }
 
+fn interleaved_samples<'a>(
+    buffer: &'a mut Option<SampleBuffer<f32>>,
+    decoded: AudioBufferRef<'_>,
+) -> &'a [f32] {
+    let spec = *decoded.spec();
+    let capacity = decoded.capacity() as u64;
+    let samples = buffer.get_or_insert_with(|| SampleBuffer::new(capacity, spec));
+    if samples.capacity() < decoded.capacity() * spec.channels.count() {
+        *samples = SampleBuffer::new(capacity, spec);
+    }
+    samples.copy_interleaved_ref(decoded);
+    samples.samples()
+}
+
 fn play_stream(session: Arc<Session>) -> Result<(), String> {
     let (_output, handle) =
         OutputStream::try_default().map_err(|error| format!("Audioausgabe: {error}"))?;
     let sink = Sink::try_new(&handle).map_err(|error| error.to_string())?;
     let (mut format, mut decoder, track_id) = open_decoder(session.clone())?;
     let (sender, receiver) = mpsc::sync_channel(12);
+    let (recycled_sender, recycled_receiver) = mpsc::sync_channel(12);
     let mut receiver = Some(receiver);
     let mut specification = None;
+    let mut sample_buffer = None;
     while !session.cancelled.load(Ordering::Relaxed) {
         let packet = format.next_packet().map_err(|error| error.to_string())?;
         if packet.track_id() != track_id {
@@ -276,17 +293,20 @@ fn play_stream(session: Arc<Session>) -> Result<(), String> {
         } else {
             specification = Some(spec);
         }
-        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        samples.copy_interleaved_ref(decoded);
-        if samples.samples().is_empty() {
+        let samples = interleaved_samples(&mut sample_buffer, decoded);
+        if samples.is_empty() {
             continue;
         }
-        if !send_pcm(&sender, samples.samples().to_vec(), &session) {
+        let mut pcm: Vec<f32> = recycled_receiver.try_recv().unwrap_or_default();
+        pcm.clear();
+        pcm.extend_from_slice(samples);
+        if !send_pcm(&sender, pcm, &session) {
             break;
         }
         if let Some(receiver) = receiver.take() {
             sink.append(LiveSource::new(
                 receiver,
+                recycled_sender.clone(),
                 session.clone(),
                 spec.channels.count() as u16,
                 spec.rate,
@@ -298,6 +318,7 @@ fn play_stream(session: Arc<Session>) -> Result<(), String> {
 
 struct LiveSource {
     receiver: Receiver<Vec<f32>>,
+    recycled: SyncSender<Vec<f32>>,
     session: Arc<Session>,
     current: Vec<f32>,
     position: usize,
@@ -313,12 +334,14 @@ struct LiveSource {
 impl LiveSource {
     fn new(
         receiver: Receiver<Vec<f32>>,
+        recycled: SyncSender<Vec<f32>>,
         session: Arc<Session>,
         channels: u16,
         sample_rate: u32,
     ) -> Self {
         Self {
             receiver,
+            recycled,
             session,
             current: Vec::new(),
             position: 0,
@@ -347,6 +370,11 @@ impl Iterator for LiveSource {
         } else if self.channel_position != 0 {
             0.0
         } else {
+            if !self.current.is_empty() {
+                let consumed = std::mem::take(&mut self.current);
+                let _ = self.recycled.try_send(consumed);
+                self.position = 0;
+            }
             match self.receiver.try_recv() {
                 Ok(samples) if !samples.is_empty() => {
                     self.current = samples;
@@ -408,11 +436,49 @@ impl Source for LiveSource {
 mod tests {
     use super::*;
 
+    fn live_source(
+        receiver: Receiver<Vec<f32>>,
+        session: Arc<Session>,
+        channels: u16,
+        sample_rate: u32,
+    ) -> LiveSource {
+        let (recycled, _) = mpsc::sync_channel(12);
+        LiveSource::new(receiver, recycled, session, channels, sample_rate)
+    }
+
+    #[test]
+    fn reused_conversion_buffer_preserves_stereo_and_handles_larger_packets() {
+        use std::borrow::Cow;
+        use symphonia::core::audio::{AudioBuffer, Channels, Signal, SignalSpec};
+
+        let spec = SignalSpec::new(44_100, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut buffer = None;
+        let mut previous = None;
+        for frames in [4, 2, 8] {
+            let mut decoded = AudioBuffer::<f32>::new(frames, spec);
+            decoded.render_reserved(None);
+            decoded.chan_mut(0).fill(0.25);
+            decoded.chan_mut(1).fill(-0.75);
+            let samples =
+                interleaved_samples(&mut buffer, AudioBufferRef::F32(Cow::Borrowed(&decoded)));
+            assert_eq!(samples.len(), frames as usize * 2);
+            assert!(samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| *frame == [0.25, -0.75]));
+            if frames == 2 {
+                assert_eq!(Some(samples.as_ptr()), previous);
+            }
+            previous = Some(samples.as_ptr());
+        }
+    }
+
     #[test]
     fn source_underflow_does_not_block_and_stop_is_immediate() {
         let (_sender, receiver) = mpsc::sync_channel(2);
         let session = Arc::new(Session::new(1.0));
-        let mut source = LiveSource::new(receiver, session.clone(), 2, 44_100);
+        let mut source = live_source(receiver, session.clone(), 2, 44_100);
         assert_eq!(source.next(), Some(0.0));
         session.cancelled.store(true, Ordering::Relaxed);
         assert_eq!(source.next(), None);
@@ -423,7 +489,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(2);
         sender.send(vec![0.8; FFT_SIZE * 2]).unwrap();
         let session = Arc::new(Session::new(0.5));
-        let mut source = LiveSource::new(receiver, session.clone(), 2, 44_100);
+        let mut source = live_source(receiver, session.clone(), 2, 44_100);
         for _ in 0..FFT_SIZE * 2 {
             assert_eq!(source.next(), Some(0.4));
         }
@@ -443,17 +509,46 @@ mod tests {
     }
 
     #[test]
+    fn source_recycles_consumed_packet_buffers() {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let (recycled_sender, recycled_receiver) = mpsc::sync_channel(2);
+        let first = vec![0.1, 0.2];
+        let first_pointer = first.as_ptr();
+        sender.send(first).unwrap();
+        let mut source = LiveSource::new(
+            receiver,
+            recycled_sender,
+            Arc::new(Session::new(1.0)),
+            2,
+            44_100,
+        );
+
+        assert_eq!(source.next(), Some(0.1));
+        assert_eq!(source.next(), Some(0.2));
+        assert_eq!(source.next(), Some(0.0));
+
+        let mut reused = recycled_receiver.try_recv().unwrap();
+        assert_eq!(reused.as_ptr(), first_pointer);
+        reused.clear();
+        reused.extend([0.3, 0.4]);
+        sender.send(reused).unwrap();
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(0.3));
+        assert_eq!(source.next(), Some(0.4));
+    }
+
+    #[test]
     fn closed_channel_ends_playback() {
         let (sender, receiver) = mpsc::sync_channel(2);
         drop(sender);
-        let mut source = LiveSource::new(receiver, Arc::new(Session::new(1.0)), 2, 44_100);
+        let mut source = live_source(receiver, Arc::new(Session::new(1.0)), 2, 44_100);
         assert_eq!(source.next(), None);
     }
 
     #[test]
     fn underflow_preserves_stereo_channel_alignment() {
         let (sender, receiver) = mpsc::sync_channel(2);
-        let mut source = LiveSource::new(receiver, Arc::new(Session::new(1.0)), 2, 44_100);
+        let mut source = live_source(receiver, Arc::new(Session::new(1.0)), 2, 44_100);
         assert_eq!(source.next(), Some(0.0));
         sender.send(vec![0.25, 0.75]).unwrap();
         assert_eq!(source.next(), Some(0.0));
@@ -477,6 +572,7 @@ mod tests {
         let (mut format, mut decoder, track_id) = open_decoder(session).unwrap();
         let mut frames = 0;
         let mut peak = 0.0_f32;
+        let mut sample_buffer = None;
         for _ in 0..100 {
             let packet = format.next_packet().unwrap();
             if packet.track_id() != track_id {
@@ -485,11 +581,8 @@ mod tests {
             if let Ok(decoded) = decoder.decode(&packet) {
                 assert_eq!(decoded.spec().rate, 44_100);
                 assert_eq!(decoded.spec().channels.count(), 2);
-                let mut samples =
-                    SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-                samples.copy_interleaved_ref(decoded);
+                let samples = interleaved_samples(&mut sample_buffer, decoded);
                 peak = samples
-                    .samples()
                     .iter()
                     .map(|sample| sample.abs())
                     .fold(peak, f32::max);

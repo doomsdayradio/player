@@ -63,7 +63,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: windows-registry-x64-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+            target/debug
+          key: windows-registry-x64-rust-${{ env.RUST_TOOLCHAIN }}-debug-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-registry-x64-rust-${{ env.RUST_TOOLCHAIN }}-
       - name: Format, tests and lint
         shell: pwsh

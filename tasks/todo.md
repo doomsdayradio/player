@@ -22,7 +22,7 @@ die normalen Desktop-/Audiobibliotheken voraus; macOS-Builds sind unsigniert.
 - [x] Optimierten Windows-Build erzeugen.
 - [x] Build-Pipeline für Windows, Debian und beide Mac-Architekturen erstellen.
 - [x] Portabilitätsgrenzen und Startanleitung dokumentieren.
-- [ ] Manuelle Sichtprüfung des Windows-Fensters (offen).
+- [x] Manuelle Sichtprüfung des Windows-Fensters.
 - [x] Linux-Release unter Debian 13/WSL bauen und zehn Unit-Tests ausführen.
 - [x] Bibliotheken, Symbole und gleichen Testsatz unter Fedora 42/WSL prüfen.
 - [x] Echte Streamdecodierung unter Debian und Fedora prüfen.
@@ -89,6 +89,10 @@ Debian-Buildwerkzeuge und Laufzeitbibliotheken in WSL installiert; Rust 1.99.0
 unter /home/fab1/.cargo/bin. Buildcache /home/fab1/.cache/doomsday-radio-target
 hält Windows-Builds getrennt. Der Windows-Projektmount in Debian ist
 schreibgeschützt; Artefakt daher über den Windows-Zugriff auf WSL kopiert.
-Lokale Buildtask in .vscode/tasks.json angelegt. Der Nutzer reicht die
+Die lokale Buildtask in .vscode/tasks.json wurde wieder entfernt; .vscode/
+ist in .gitignore eingetragen und für den Build nicht nötig. Der Nutzer reicht die
 GitHub-Repository-Adresse für macOS später nach; bis dahin keine weiteren
 Rückfragen und kein vorgetäuschter Mac-Build.
+
+Windows-Sichtprüfung bei Standardgröße: kein Clipping; Start/Stopp, Mute,
+Leertaste und Wiederherstellung der letzten Lautstärke nach 0 % geprüft.
