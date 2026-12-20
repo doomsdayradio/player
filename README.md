@@ -2,7 +2,7 @@
 
 ## Die Doomsday-Welt
 
-**Doomsday Radio ist eine Sendestation aus dem Jahr 2222** — Radio, Geschichten
+**Doomsday Radio ist unserer Zeit 195 Jahre voraus** — Radio, Geschichten
 und Signale aus einer Zukunft, die noch verhindert werden kann. Ein unabhängiges
 Online-Radio als zusammenhängende Welt: automatisierte Sendungen, Musik,
 Hörspiele, Spiele und Werkzeuge. Jede Komponente ist ein eigener Sender im
@@ -36,7 +36,11 @@ Auf macOS die neue Version herunterladen und die bisherige App ersetzen.
   Bei Lautstärke 0 stellt **M** oder das Lautsprechersymbol den letzten
   hörbaren Pegel wieder her. Mit Tab lassen sich die Bedienelemente per
   Tastatur erreichen.
-- Lange Titel werden gekürzt; der vollständige Text erscheint beim Darüberfahren.
+- Der Player liest den Titel beim Start und danach etwa alle 15 Sekunden aus
+  dem [öffentlichen Icecast-Status](https://stream.doomsday.radio/status-json.xsl).
+  Dafür brauchst du keine Zugangsdaten. Fehlt der Titel oder ist der Status
+  nicht erreichbar, steht dort „Doomsday Radio“. Die Wiedergabe läuft unabhängig davon.
+  Lange Titel werden gekürzt; der vollständige Text erscheint beim Darüberfahren.
 - **UPDATES** zeigt verfügbare Versionen, Downloadfortschritt und Fehler an.
   Nach einem Fehler lässt sich die Prüfung dort erneut starten.
 - Die Windows-EXE und das Linux-Programm bleiben einzelne portable Dateien:
@@ -71,4 +75,10 @@ ohne die Schrift-Fallbacks für internationale Titel zu entfernen.
 ```sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+Den Titelabruf bei bestehender Internetverbindung separat prüfen:
+
+```sh
+cargo test --locked now_playing::tests::live_icecast_status_is_readable -- --ignored --exact --nocapture
 ```

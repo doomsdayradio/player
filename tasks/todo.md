@@ -1,5 +1,22 @@
 # Doomsday Radio Player
 
+## Titelanzeige ohne Zugangsdaten
+
+- [x] Bisherige Verwendung des Lesetokens anhand des Release-Workflows und der Build-Historie prüfen.
+- [x] Titel für `/live` direkt aus dem öffentlichen Icecast-Status lesen und Fehler unabhängig vom Audiostream behandeln.
+- [x] Lesetoken aus den drei Plattform-Builds entfernen und die Umstellung dokumentieren.
+- [x] Titelverarbeitung, Live-Abruf, Workflow und Windows-Build prüfen.
+
+### Ergebnis der Prüfung
+
+27 lokale Tests sowie die Live-Tests für Icecast und MP3-Decodierung bestanden.
+Formatierung, Clippy und Windows-Release mit Rust 1.99.0 erfolgreich.
+Die EXE enthält die öffentliche Statusadresse, aber weder den gesetzten
+Testmarker noch den alten ntfy-Host. Der YAML-Vergleich mit dem vorherigen
+Workflow bestätigt, dass nur die Titelkonfiguration und ihre Prüfung entfallen.
+Linux und macOS wurden nicht neu gebaut. Widerruf und Veröffentlichung sind
+in [den Betriebsentscheidungen](../docs/decisions.md) beschrieben.
+
 ## Vereinbarter Umfang
 
 Native Rust-App, ausschließlich <https://stream.doomsday.radio/live>.
